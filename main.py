@@ -211,13 +211,13 @@ def extract_payment(event: dict) -> dict | None:
         if str(obj.get("payment_status") or "").lower() != "paid":
             return None
         amount_minor = _safe_int(obj.get("amount_total"))
-        currency = str(obj.get("currency") or "usd").lower()
+        currency = str(obj.get("currency") or "").lower()
         customer_email = ((obj.get("customer_details") or {}).get("email") or obj.get("customer_email") or "")
         payment_intent = str(obj.get("payment_intent") or obj.get("id") or "")
         recurring = False
     else:  # invoice.paid
         amount_minor = _safe_int(obj.get("amount_paid"))
-        currency = str(obj.get("currency") or "usd").lower()
+        currency = str(obj.get("currency") or "").lower()
         customer_email = str(obj.get("customer_email") or "")
         payment_intent = str(obj.get("payment_intent") or obj.get("id") or "")
         recurring = True
