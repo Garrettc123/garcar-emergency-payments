@@ -77,6 +77,7 @@ class PaymentReceiverTests(unittest.TestCase):
         payment = main.extract_payment(event)
         self.assertEqual(payment["sku"], "workflow-sprint-497")
         self.assertEqual(payment["fulfill_hours"], 24)
+        self.assertEqual(payment["status"], "PAID_MANUAL_REVIEW")
 
     def test_unpaid_checkout_is_not_queued(self):
         event = self.checkout_event("evt_unpaid")
@@ -111,6 +112,7 @@ class PaymentReceiverTests(unittest.TestCase):
             with self.subTest(amount=amount, currency=currency):
                 event = self.checkout_event()
                 event["data"]["object"].update(metadata={"sku": "MLS-497"},
+                                                payment_link="plink_1UEcv4FKGbk21LK57hRic0dR",
                                                 amount_total=amount, currency=currency)
                 self.assertEqual(main.extract_payment(event)["status"], expected)
 
@@ -125,7 +127,10 @@ class PaymentReceiverTests(unittest.TestCase):
         ]
         for ref, metadata, old_sku, old_status, _ in cases:
             event = self.checkout_event("event-" + ref)
-            event["data"]["object"].update(payment_intent=ref, amount_total=49700, metadata=metadata)
+            event["data"]["object"].update(
+                payment_intent=ref, amount_total=49700, metadata=metadata,
+                payment_link="plink_1UEcv4FKGbk21LK57hRic0dR" if ref == "approved" else None,
+            )
             main.record_event(event, json.dumps(event).encode())
             with main._connect() as db:
                 db.execute("UPDATE payments SET status=?, sku=? WHERE payment_reference=?",
@@ -136,6 +141,89 @@ class PaymentReceiverTests(unittest.TestCase):
             statuses = dict(db.execute("SELECT payment_reference, status FROM payments"))
         self.assertEqual(statuses, {ref: expected for ref, _, _, _, expected in cases})
         self.assertFalse(main.reserve_fulfillment_attempt("old-guess"))
+
+    def test_verified_stripe_payment_link_requires_exact_offer_and_amount(self):
+        verified = (
+            ("plink_1UEcv4FKGbk21LK57hRic0dR", "MLS-497", 49700),
+            ("plink_1UHN4YFKGbk21LK5Hyg4W2Cf", "AI-AUDIT-299", 29900),
+            ("plink_1UExqpFKGbk21LK5PHxGbDRd", "LB-2500", 250000),
+            ("plink_1UGpMIFKGbk21LK5RHl8asRI", "LB-2500", 250000),
+        )
+        for link, sku, amount in verified:
+            with self.subTest(link=link):
+                event = self.checkout_event()
+                event["data"]["object"].update(
+                    payment_link=link, metadata={"sku": sku},
+                    amount_total=amount, currency="usd",
+                )
+                payment = main.extract_payment(event)
+                self.assertEqual(payment["status"], "PAID_PENDING_FULFILLMENT")
+                self.assertEqual(json.loads(payment["metadata_json"])["_verified_payment_link"], link)
+
+    def test_mismatched_or_unverified_link_never_autofulfills(self):
+        cases = (
+            ("plink_1UEcv4FKGbk21LK57hRic0dR", "other-497", 49700, "usd"),
+            ("plink_1UEcv4FKGbk21LK57hRic0dR", "MLS-497", 4700, "usd"),
+            ("plink_1UEcv4FKGbk21LK57hRic0dR", "MLS-497", 49700, "eur"),
+            ("plink_1UHN4YFKGbk21LK5Hyg4W2Cf", "AI-AUDIT-299", 49700, "usd"),
+            ("plink_1UEcv4FKGbk21LK57hRic0dR", "LB-2500", 250000, "usd"),
+            ("unknown-link", "MLS-497", 49700, "usd"),
+            (None, "MLS-497", 49700, "usd"),
+        )
+        for link, sku, amount, currency in cases:
+            with self.subTest(link=link, sku=sku, amount=amount):
+                event = self.checkout_event()
+                event["data"]["object"].update(
+                    payment_link=link, metadata={"sku": sku},
+                    amount_total=amount, currency=currency,
+                )
+                self.assertEqual(main.extract_payment(event)["status"], "PAID_MANUAL_REVIEW")
+
+    def test_invoice_cannot_claim_verified_payment_link_via_metadata(self):
+        event = {
+            "id": "evt_invoice", "type": "invoice.paid",
+            "data": {"object": {
+                "id": "in_fixture", "amount_paid": 49700, "currency": "usd",
+                "payment_intent": "pi_fixture", "metadata": {
+                    "sku": "MLS-497",
+                    "_verified_payment_link": "plink_1UEcv4FKGbk21LK57hRic0dR",
+                },
+            }},
+        }
+        payment = main.extract_payment(event)
+        self.assertEqual(payment["status"], "PAID_MANUAL_REVIEW")
+        self.assertIsNone(json.loads(payment["metadata_json"])["_verified_payment_link"])
+
+    def test_legacy_pending_without_verified_link_is_reclassified(self):
+        event = self.checkout_event("evt_prior_no_link")
+        event["data"]["object"].update(
+            payment_intent="pi_prior_no_link", amount_total=49700,
+            metadata={"sku": "MLS-497"},
+        )
+        main.record_event(event, json.dumps(event).encode())
+        with main._connect() as db:
+            db.execute(
+                "UPDATE payments SET status='PAID_PENDING_FULFILLMENT', "
+                "metadata_json=? WHERE payment_reference=?",
+                (json.dumps({"sku": "MLS-497"}), "pi_prior_no_link"),
+            )
+        main.init_db()
+        with main._connect() as db:
+            row = db.execute(
+                "SELECT status FROM payments WHERE payment_reference=?",
+                ("pi_prior_no_link",),
+            ).fetchone()
+        self.assertEqual(row["status"], "PAID_MANUAL_REVIEW")
+
+    def test_malformed_historical_payment_link_never_crashes_migration(self):
+        for malformed in ([], {"spoof": True}, 123, False):
+            receipt = json.dumps({
+                "sku": "MLS-497",
+                "_verified_payment_link": malformed,
+            })
+            self.assertTrue(
+                main.stored_receipt_needs_review(receipt, "MLS-497", 49700, "usd")
+            )
 
     def test_private_metrics_bearer_check(self):
         with patch.object(main, "METRICS_READ_TOKEN", "long-read-only-metrics-token"):
@@ -149,10 +237,10 @@ class PaymentReceiverTests(unittest.TestCase):
 
     def test_downstream_handoff_requires_bearer_token(self):
         event = self.checkout_event("evt_withheld_no_token")
-        event["data"]["object"]["metadata"] = {
-            "sku": "approved-contract-review",
-            "offer_name": "Approved Contract Review",
-        }
+        event["data"]["object"].update(
+            payment_link="plink_1UEcv4FKGbk21LK57hRic0dR", amount_total=49700,
+            metadata={"sku": "MLS-497", "offer_name": "Lead Follow-Up Review"},
+        )
         _, payment = main.record_event(event, json.dumps(event).encode())
         self.assertEqual(payment["status"], "PAID_PENDING_FULFILLMENT")
         with patch.object(main, "FULFILLMENT_WEBHOOK_URL", "https://internal.example/fulfill"):

@@ -23,6 +23,7 @@ def checkout():
             "payment_status": "paid",
             "amount_total": 49700,
             "currency": "usd",
+            "payment_link": "plink_1UEcv4FKGbk21LK57hRic0dR",
             "metadata": {"sku": "MLS-497"},
         }},
     }
@@ -48,7 +49,7 @@ class ReceiverSafetyTests(unittest.TestCase):
             patch.object(main, "UNSIGNED_LOCAL_TEST", False),
             patch.object(main, "FULFILLMENT_WEBHOOK_URL",
                          "https://example.net/fulfillment"),
-            patch.object(main, "FULFILLMENT_WEBHOOK_TOKEN", "fixture-auth-only-token"),
+            patch.object(main, "FULFILLMENT_WEBHOOK_TOKEN", "fixture-auth-only-token-no-real-secrets-123"),
         ]
         for p in self.patchers:
             p.start()
