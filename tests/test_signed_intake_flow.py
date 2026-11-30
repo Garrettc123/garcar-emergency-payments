@@ -152,6 +152,15 @@ class SignedIntakeFlowTests(unittest.TestCase):
         self.assertFalse(response["fulfillment_notified"])
         self.assertEqual(self.status(), "PAID_PENDING_FULFILLMENT")
 
+    def test_short_downstream_token_is_rejected_before_attempt(self):
+        with patch.object(main, "FULFILLMENT_WEBHOOK_TOKEN", "short-fixture"):
+            with patch.object(main, "urlopen", side_effect=AssertionError("outbound attempted")):
+                code, response = self.post(self.event())
+        self.assertEqual(code, 502)
+        self.assertFalse(response["fulfillment_notified"])
+        self.assertEqual(self.status(), "PAID_PENDING_FULFILLMENT")
+        self.assertEqual(main.fulfillment_summary()["fulfillment_attempting"], 0)
+
     def test_downstream_timeout_requires_reconciliation_not_blind_replay(self):
         outbound = []
         def timeout(_request, _timeout=None, **_kw):
