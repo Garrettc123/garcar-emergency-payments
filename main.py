@@ -31,9 +31,14 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "garcar_payments.sqlite3")))
 SIGNATURE_TOLERANCE_SECONDS = int(os.environ.get("STRIPE_SIGNATURE_TOLERANCE_SECONDS", "300"))
 
-OFFER_BY_AMOUNT = {
-    4700: {"name": "$47 Contractor Lead Leak Audit", "sku": "contractor-audit-47", "fulfill_hours": 48},
-    250000: {"name": "$2,500 CRM Safeguard", "sku": "crm-safeguard-2500", "fulfill_hours": 72},
+# Verified against the operator's Stripe live Payment Links on 2026-11-30.
+# A signed session must match its Stripe payment_link, SKU, amount, and USD
+# currency. Anything else remains recorded for manual review (never discarded).
+VERIFIED_PAYMENT_LINK_OFFERS = {
+    "plink_1UEcv4FKGbk21LK57hRic0dR": ("MLS-497", 49700, "usd"),
+    "plink_1UHN4YFKGbk21LK5Hyg4W2Cf": ("AI-AUDIT-299", 29900, "usd"),
+    "plink_1UExqpFKGbk21LK5PHxGbDRd": ("LB-2500", 250000, "usd"),
+    "plink_1UGpMIFKGbk21LK5RHl8asRI": ("LB-2500", 250000, "usd"),
 }
 FULFILLABLE_EVENTS = {
     "checkout.session.completed",
@@ -150,9 +155,15 @@ def explicit_sku(metadata: dict) -> str:
     return raw_sku.strip() if isinstance(raw_sku, str) else ""
 
 
-def offer_needs_review(sku: str, amount_minor: int, currency: str) -> bool:
-    return (not sku or sku.startswith("manual-review-") or sku == "metadata-offer"
-            or (sku == "MLS-497" and (amount_minor != 49700 or currency != "usd")))
+def offer_needs_review(sku: str, amount_minor: int, currency: str,
+                       payment_link: str | None = None) -> bool:
+    """Unknown orders are retained for review, never auto-handed-off.
+
+    Link identity comes from Stripe's signed Checkout Session top-level field,
+    not from metadata that merely asserts a link or names an offer.
+    """
+    expected = VERIFIED_PAYMENT_LINK_OFFERS.get(payment_link)
+    return expected is None or expected != (sku, amount_minor, currency)
 
 
 def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
@@ -161,7 +172,8 @@ def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int,
     except (ValueError, TypeError):
         return True
     return (not isinstance(metadata, dict) or explicit_sku(metadata) != sku
-            or offer_needs_review(sku, amount_minor, currency))
+            or offer_needs_review(sku, amount_minor, currency,
+                                  metadata.get("_verified_payment_link")))
 
 
 def resolve_offer(obj: dict, amount_minor: int) -> dict:
@@ -213,7 +225,13 @@ def extract_payment(event: dict) -> dict | None:
         return None
     offer = resolve_offer(obj, amount_minor)
     sku = offer["sku"]
-    hold = offer_needs_review(sku, amount_minor, obj.get("currency"))
+    payment_link = obj.get("payment_link") if event_type.startswith("checkout.session") else None
+    if not isinstance(payment_link, str):
+        payment_link = None
+    hold = offer_needs_review(sku, amount_minor, currency, payment_link)
+    receipt_metadata = dict(_metadata(obj))
+    # Overwrite any user-supplied reserved metadata key with Stripe's session field.
+    receipt_metadata["_verified_payment_link"] = payment_link
     payment_reference = payment_intent or f"{event.get('id')}-{amount_minor}"
     return {
         "payment_reference": payment_reference,
@@ -229,7 +247,7 @@ def extract_payment(event: dict) -> dict | None:
         "recurring": 1 if recurring else 0,
         "status": "PAID_MANUAL_REVIEW" if hold else "PAID_PENDING_FULFILLMENT",
         "created_at": utc_now(),
-        "metadata_json": json.dumps(_metadata(obj), sort_keys=True),
+        "metadata_json": json.dumps(receipt_metadata, sort_keys=True),
     }
 
 
