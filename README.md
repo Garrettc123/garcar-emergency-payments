@@ -13,7 +13,7 @@ The earlier emergency receiver could accept unsigned webhooks when the signing s
 - Verifies Stripe `v1` signatures and rejects stale timestamps.
 - Stores Stripe event IDs and payment references in SQLite with uniqueness constraints.
 - Ignores duplicate deliveries and unpaid Checkout sessions.
-- Uses Stripe metadata to disambiguate offers; an untagged `$497` purchase enters manual review.
+- Requires a matching **signed Stripe Checkout Session payment_link ID**, SKU, amount and USD currency from an explicit allowlist for downstream notification. Untagged, unfamiliar, direct-session, and invoice receipts enter manual review rather than automatic fulfillment.
 - Supports an optional HTTPS fulfillment webhook.
 - Reports collected amounts without mislabeling them as authoritative MRR.
 
@@ -75,16 +75,18 @@ Subscribe to:
 - `checkout.session.async_payment_succeeded`
 - `invoice.paid`
 
-Add metadata to every Payment Link or Checkout Session:
+The verified live Payment Links authorized for **automatic downstream intake notifications** as of 2026-11-30 are:
 
-```text
-sku=contractor-audit-47
-sku=workflow-sprint-497
-sku=lead-list-review-497
-sku=crm-safeguard-2500
-```
+| Payment Link ID | Session SKU metadata | Exact total |
+|---|---|---:|
+| `plink_1UEcv4FKGbk21LK57hRic0dR` | `MLS-497` | $497 USD |
+| `plink_1UHN4YFKGbk21LK5Hyg4W2Cf` | `AI-AUDIT-299` | $299 USD |
+| `plink_1UExqpFKGbk21LK5PHxGbDRd` | `LB-2500` | $2,500 USD |
+| `plink_1UGpMIFKGbk21LK5RHl8asRI` | `LB-2500` | $2,500 USD |
 
-Also set `offer_name` and `fulfill_hours` when the offer differs from the amount fallback.
+Stripe Payment Link metadata is copied to its Checkout Sessions. The receiver verifies the Session's **top-level `payment_link` property**, not a payment-link identifier claimed inside custom metadata. Only an exact link/SKU/amount/currency match is eligible for automatic *handoff*, and that is not evidence of completed customer fulfillment or settled funds.
+
+All other signed paid receipts enter `PAID_MANUAL_REVIEW` with deduplication preserved. Never re-enable older generic price fallbacks or add new SKUs without validating their actual Stripe Payment Link and a reviewed deployment.
 
 ## Endpoints
 
