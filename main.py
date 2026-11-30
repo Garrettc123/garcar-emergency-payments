@@ -162,7 +162,7 @@ def offer_needs_review(sku: str, amount_minor: int, currency: str,
     Link identity comes from Stripe's signed Checkout Session top-level field,
     not from metadata that merely asserts a link or names an offer.
     """
-    expected = VERIFIED_PAYMENT_LINK_OFFERS.get(payment_link)
+    expected = VERIFIED_PAYMENT_LINK_OFFERS.get(payment_link) if isinstance(payment_link, str) else None
     return expected is None or expected != (sku, amount_minor, currency)
 
 
