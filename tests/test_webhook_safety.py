@@ -23,6 +23,7 @@ def checkout():
             "payment_status": "paid",
             "amount_total": 49700,
             "currency": "usd",
+            "payment_link": "plink_1UEcv4FKGbk21LK57hRic0dR",
             "metadata": {"sku": "MLS-497"},
         }},
     }
