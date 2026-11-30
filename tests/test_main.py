@@ -215,6 +215,16 @@ class PaymentReceiverTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row["status"], "PAID_MANUAL_REVIEW")
 
+    def test_malformed_historical_payment_link_never_crashes_migration(self):
+        for malformed in ([], {"spoof": True}, 123, False):
+            receipt = json.dumps({
+                "sku": "MLS-497",
+                "_verified_payment_link": malformed,
+            })
+            self.assertTrue(
+                main.stored_receipt_needs_review(receipt, "MLS-497", 49700, "usd")
+            )
+
     def test_private_metrics_bearer_check(self):
         with patch.object(main, "METRICS_READ_TOKEN", "long-read-only-metrics-token"):
             self.assertFalse(main.metrics_authorized(""))
