@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 PORT = int(os.environ.get("PORT", "8080"))
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -322,6 +322,52 @@ def fulfillment_summary() -> dict:
     }
 
 
+MAX_ACK_BYTES = 8192
+
+
+class _NoFulfillmentRedirect(HTTPRedirectHandler):
+    """Do not forward the bearer credential or order data to a redirect target."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urlopen(request, timeout):
+    return build_opener(_NoFulfillmentRedirect()).open(request, timeout=timeout)
+
+
+def _unique_ack_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate acknowledgment key")
+        result[key] = value
+    return result
+
+
+def receipt_acknowledged(response, payment_reference):
+    """Acknowledge only the fulfillment API's receipt-only contract."""
+    if response.status not in (200, 202):
+        return False
+    if response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+        return False
+    try:
+        raw = response.read(MAX_ACK_BYTES + 1)
+        if not raw or len(raw) > MAX_ACK_BYTES:
+            return False
+        ack = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_ack_pairs)
+    except (ValueError, UnicodeError):
+        return False
+    return (
+        isinstance(ack, dict)
+        and set(ack) == {"accepted", "duplicate", "processing_status", "payment_reference", "revenue_verification"}
+        and ack.get("accepted") is True
+        and ack.get("duplicate") is (response.status == 200)
+        and ack.get("processing_status") == "RECEIVED_UNFULFILLED"
+        and ack.get("payment_reference") == payment_reference
+        and ack.get("revenue_verification") == "upstream_stripe_reconciliation_required"
+    )
+
+
 def notify_fulfillment(payment: dict) -> bool:
     # An untagged or name-only payment must never trigger an external handoff.
     if payment.get("status") != "PAID_PENDING_FULFILLMENT":
@@ -374,7 +420,7 @@ def notify_fulfillment(payment: dict) -> bool:
             Request(FULFILLMENT_WEBHOOK_URL, data=body, headers=headers, method="POST"),
             timeout=10,
         ) as response:
-            confirmed = 200 <= response.status < 300
+            confirmed = receipt_acknowledged(response, payment["payment_reference"])
     except Exception as exc:
         # Network timeout, reset, non-2xx HTTP: the remote side might still
         # have applied the action. Failing open and auto-retrying could
