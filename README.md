@@ -146,3 +146,7 @@ Do not send paid traffic until all of these pass:
 ## Founder
 
 Garrett Carrol · Grandview / Kopperl, Texas
+
+### Payment provenance upgrade
+
+New signed Checkout Sessions store the top-level Stripe Payment Link in a dedicated database column. Historical pending rows lacking that column's provenance are held for review, including rows with apparently valid custom metadata. Existing in-flight, notified and unknown-outcome rows are preserved. Exact event-ID redelivery requires a matching raw payload digest; conflicts are refused rather than dispatched. Fulfillment redirects are denied, and the durable provenance gate is rechecked when reserving an attempt. Review the migration against a restored backup before production rollout. This does not verify any live settlement or customer delivery.
