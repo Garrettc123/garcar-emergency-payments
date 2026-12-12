@@ -225,6 +225,39 @@ class PaymentReceiverTests(unittest.TestCase):
                 main.stored_receipt_needs_review(receipt, "MLS-497", 49700, "usd")
             )
 
+    def test_event_id_conflicting_payload_is_rejected(self):
+        event = self.checkout_event("evt_conflict")
+        raw = json.dumps(event).encode()
+        main.record_event(event, raw)
+        event["data"]["object"]["amount_total"] = 49700
+        with self.assertRaisesRegex(ValueError, "conflicts with stored payload digest"):
+            main.record_event(event, json.dumps(event).encode())
+        self.assertEqual(main.aggregate_revenue()["gross_collected_minor"], 4700)
+
+    def test_legacy_reserved_metadata_cannot_authorize_dispatch(self):
+        event = self.checkout_event("evt_legacy_spoof")
+        event["data"]["object"].update(amount_total=49700, metadata={"sku": "MLS-497"})
+        main.record_event(event, json.dumps(event).encode())
+        forged = json.dumps({"sku": "MLS-497", "_verified_payment_link": "plink_1UEcv4FKGbk21LK57hRic0dR"})
+        with main._connect() as db:
+            db.execute("UPDATE payments SET status='PAID_PENDING_FULFILLMENT', metadata_json=?", (forged,))
+            db.execute("ALTER TABLE payments DROP COLUMN verified_payment_link")
+        main.init_db()
+        self.assertFalse(main.reserve_fulfillment_attempt("pi_1"))
+        self.assertEqual(main.fulfillment_summary()["paid_manual_review"], 1)
+
+    def test_reservation_rechecks_persisted_provenance(self):
+        event = self.checkout_event("evt_bad_reservation")
+        event["data"]["object"].update(amount_total=49700, metadata={"sku": "MLS-497"})
+        main.record_event(event, json.dumps(event).encode())
+        with main._connect() as db:
+            db.execute("UPDATE payments SET status='PAID_PENDING_FULFILLMENT'")
+        self.assertFalse(main.reserve_fulfillment_attempt("pi_1"))
+        self.assertEqual(main.fulfillment_summary()["paid_manual_review"], 1)
+
+    def test_fulfillment_redirect_denied(self):
+        self.assertIsNone(main.NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.example"))
+
     def test_private_metrics_bearer_check(self):
         with patch.object(main, "METRICS_READ_TOKEN", "long-read-only-metrics-token"):
             self.assertFalse(main.metrics_authorized(""))
