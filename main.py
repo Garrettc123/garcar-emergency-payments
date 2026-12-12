@@ -10,7 +10,17 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urlopen(request, timeout=10):
+    # A downstream redirect must never forward the bearer token or buyer data.
+    return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
 
 PORT = int(os.environ.get("PORT", "8080"))
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -89,17 +99,22 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 metadata_json TEXT NOT NULL,
+                verified_payment_link TEXT,
                 FOREIGN KEY(event_id) REFERENCES stripe_events(event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at);
             """
         )
-        # Older versions could leave an unidentified offer pending for dispatch.
-        connection.create_function("receipt_needs_review", 4, stored_receipt_needs_review)
+        # Legacy metadata is not proof of Stripe top-level Payment Link provenance.
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(payments)")}
+        if "verified_payment_link" not in columns:
+            connection.execute("ALTER TABLE payments ADD COLUMN verified_payment_link TEXT")
+        connection.create_function("receipt_needs_review", 5, stored_receipt_needs_review)
         connection.execute("""
             UPDATE payments SET status = 'PAID_MANUAL_REVIEW'
             WHERE status = 'PAID_PENDING_FULFILLMENT'
-              AND receipt_needs_review(metadata_json, sku, amount_minor, currency)
+              AND receipt_needs_review(metadata_json, sku, amount_minor, currency, verified_payment_link)
         """)
 
 
@@ -166,14 +181,15 @@ def offer_needs_review(sku: str, amount_minor: int, currency: str,
     return expected is None or expected != (sku, amount_minor, currency)
 
 
-def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
+def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str,
+                                verified_payment_link: str | None = None) -> bool:
     try:
         metadata = json.loads(metadata_json)
     except (ValueError, TypeError):
         return True
     return (not isinstance(metadata, dict) or explicit_sku(metadata) != sku
             or offer_needs_review(sku, amount_minor, currency,
-                                  metadata.get("_verified_payment_link")))
+                                  verified_payment_link))
 
 
 def resolve_offer(obj: dict, amount_minor: int) -> dict:
@@ -248,6 +264,7 @@ def extract_payment(event: dict) -> dict | None:
         "status": "PAID_MANUAL_REVIEW" if hold else "PAID_PENDING_FULFILLMENT",
         "created_at": utc_now(),
         "metadata_json": json.dumps(receipt_metadata, sort_keys=True),
+        "verified_payment_link": payment_link,
     }
 
 
@@ -263,6 +280,9 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
             (event_id, event_type, utc_now(), hashlib.sha256(payload).hexdigest()),
         )
         if cursor.rowcount == 0:
+            prior = connection.execute("SELECT payload_sha256 FROM stripe_events WHERE event_id = ?", (event_id,)).fetchone()
+            if not prior or not hmac.compare_digest(prior["payload_sha256"], hashlib.sha256(payload).hexdigest()):
+                raise ValueError("Stripe event ID conflicts with stored payload digest")
             return False, None
         if payment:
             payment_cursor = connection.execute(
@@ -270,13 +290,13 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
                 INSERT OR IGNORE INTO payments(
                     payment_reference, event_id, event_type, customer_email, amount_minor,
                     currency, offer_name, sku, fulfill_hours, session_id, recurring,
-                    status, created_at, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, metadata_json, verified_payment_link
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 tuple(payment[key] for key in (
                     "payment_reference", "event_id", "event_type", "customer_email", "amount_minor",
                     "currency", "offer_name", "sku", "fulfill_hours", "session_id", "recurring",
-                    "status", "created_at", "metadata_json"
+                    "status", "created_at", "metadata_json", "verified_payment_link"
                 )),
             )
             if payment_cursor.rowcount == 0:
@@ -287,6 +307,11 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
 def reserve_fulfillment_attempt(payment_reference: str) -> bool:
     """Claim one handoff attempt; crash never falsely marks it delivered."""
     with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM payments WHERE payment_reference = ?", (payment_reference,)).fetchone()
+        if not row or stored_receipt_needs_review(row["metadata_json"], row["sku"], row["amount_minor"], row["currency"], row["verified_payment_link"]):
+            connection.execute("UPDATE payments SET status = 'PAID_MANUAL_REVIEW' WHERE payment_reference = ? AND status = 'PAID_PENDING_FULFILLMENT'", (payment_reference,))
+            return False
         cursor = connection.execute(
             """
             UPDATE payments SET status = 'FULFILLMENT_ATTEMPTING'
@@ -350,7 +375,7 @@ def notify_fulfillment(payment: dict) -> bool:
         if (target.scheme != "https" or not target.hostname
                 or target.username is not None or target.password is not None
                 or target.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
-                or target.fragment):
+                or target.fragment or target.query or target.port not in (None, 443)):
             log("Fulfillment target rejected: must be a nonlocal HTTPS endpoint")
             return False
     except ValueError:
