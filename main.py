@@ -151,8 +151,17 @@ def explicit_sku(metadata: dict) -> str:
 
 
 def offer_needs_review(sku: str, amount_minor: int, currency: str) -> bool:
-    return (not sku or sku.startswith("manual-review-") or sku == "metadata-offer"
-            or (sku == "MLS-497" and (amount_minor != 49700 or currency != "usd")))
+    # Explicit SKU metadata is not by itself an authorization to fulfill.
+    # Only known price/currency combinations can leave the manual review queue.
+    # Historical SKUs are retained for reconciliation; do not advertise them.
+    approved = {
+        "MLS-497": 49700,
+        "LB-2500": 250000,
+        "crm-safeguard-2500": 250000,
+        "contractor-audit-47": 4700,
+    }
+    return (sku not in approved or type(amount_minor) is not int
+            or amount_minor != approved[sku] or currency != "usd")
 
 
 def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
