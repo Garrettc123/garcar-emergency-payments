@@ -150,8 +150,8 @@ class PaymentReceiverTests(unittest.TestCase):
     def test_downstream_handoff_requires_bearer_token(self):
         event = self.checkout_event("evt_withheld_no_token")
         event["data"]["object"]["metadata"] = {
-            "sku": "approved-contract-review",
-            "offer_name": "Approved Contract Review",
+            "sku": "contractor-audit-47",
+            "offer_name": "Historical contractor audit",
         }
         _, payment = main.record_event(event, json.dumps(event).encode())
         self.assertEqual(payment["status"], "PAID_PENDING_FULFILLMENT")
