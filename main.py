@@ -19,7 +19,8 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def urlopen(request, timeout=10):
-    # A downstream redirect must never forward the bearer token or buyer data.
+    # A downstream redirect or process proxy must never forward the bearer
+    # token or buyer data. ProxyHandler({}) ignores HTTP(S)_PROXY.
     return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
 
 PORT = int(os.environ.get("PORT", "8080"))
@@ -176,7 +177,10 @@ def offer_needs_review(sku: str, amount_minor: int, currency: str,
 
     Link identity comes from Stripe's signed Checkout Session top-level field,
     not from metadata that merely asserts a link or names an offer.
+    A SKU/amount allow-list without that link is not authorization to fulfill.
     """
+    if type(amount_minor) is not int or currency != "usd":
+        return True
     expected = VERIFIED_PAYMENT_LINK_OFFERS.get(payment_link) if isinstance(payment_link, str) else None
     return expected is None or expected != (sku, amount_minor, currency)
 
@@ -355,6 +359,29 @@ def fulfillment_summary() -> dict:
     }
 
 
+def valid_fulfillment_receipt(status: int, body: bytes, reference: str) -> bool:
+    """Only a reference-bound durable intake acknowledgment counts as notified."""
+    if status not in (200, 202) or not isinstance(body, bytes) or not 0 < len(body) <= 4096:
+        return False
+    try:
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate receipt key")
+                obj[key] = value
+            return obj
+        receipt = json.loads(body, object_pairs_hook=unique)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    return (isinstance(receipt, dict)
+            and receipt.get("accepted") is True
+            and receipt.get("duplicate") is (status == 200)
+            and receipt.get("payment_reference") == reference
+            and receipt.get("processing_status") == "RECEIVED_UNFULFILLED"
+            and receipt.get("revenue_verification") == "upstream_stripe_reconciliation_required")
+
+
 def notify_fulfillment(payment: dict) -> bool:
     # An untagged or name-only payment must never trigger an external handoff.
     if payment.get("status") != "PAID_PENDING_FULFILLMENT":
@@ -410,7 +437,9 @@ def notify_fulfillment(payment: dict) -> bool:
             Request(FULFILLMENT_WEBHOOK_URL, data=body, headers=headers, method="POST"),
             timeout=10,
         ) as response:
-            confirmed = 200 <= response.status < 300
+            confirmed = valid_fulfillment_receipt(
+                response.status, response.read(4097), payment["payment_reference"]
+            )
     except Exception as exc:
         # Network timeout, reset, non-2xx HTTP: the remote side might still
         # have applied the action. Failing open and auto-retrying could
