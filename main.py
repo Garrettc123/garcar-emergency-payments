@@ -10,8 +10,18 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request
-from fulfillment_transport import open_no_redirect as urlopen
+from urllib.request import Request, build_opener, ProxyHandler, HTTPRedirectHandler
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def urlopen(request, timeout=10):
+    # A downstream redirect or process proxy must never forward the bearer
+    # token or buyer data. ProxyHandler({}) ignores HTTP(S)_PROXY.
+    return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
 
 PORT = int(os.environ.get("PORT", "8080"))
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -32,9 +42,14 @@ DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
 DB_PATH = Path(os.environ.get("DB_PATH", str(DATA_DIR / "garcar_payments.sqlite3")))
 SIGNATURE_TOLERANCE_SECONDS = int(os.environ.get("STRIPE_SIGNATURE_TOLERANCE_SECONDS", "300"))
 
-OFFER_BY_AMOUNT = {
-    4700: {"name": "$47 Contractor Lead Leak Audit", "sku": "contractor-audit-47", "fulfill_hours": 48},
-    250000: {"name": "$2,500 CRM Safeguard", "sku": "crm-safeguard-2500", "fulfill_hours": 72},
+# Verified against the operator's Stripe live Payment Links on 2026-11-30.
+# A signed session must match its Stripe payment_link, SKU, amount, and USD
+# currency. Anything else remains recorded for manual review (never discarded).
+VERIFIED_PAYMENT_LINK_OFFERS = {
+    "plink_1UEcv4FKGbk21LK57hRic0dR": ("MLS-497", 49700, "usd"),
+    "plink_1UHN4YFKGbk21LK5Hyg4W2Cf": ("AI-AUDIT-299", 29900, "usd"),
+    "plink_1UExqpFKGbk21LK5PHxGbDRd": ("LB-2500", 250000, "usd"),
+    "plink_1UGpMIFKGbk21LK5RHl8asRI": ("LB-2500", 250000, "usd"),
 }
 FULFILLABLE_EVENTS = {
     "checkout.session.completed",
@@ -85,17 +100,22 @@ def init_db() -> None:
                 status TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 metadata_json TEXT NOT NULL,
+                verified_payment_link TEXT,
                 FOREIGN KEY(event_id) REFERENCES stripe_events(event_id)
             );
             CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at);
             """
         )
-        # Older versions could leave an unidentified offer pending for dispatch.
-        connection.create_function("receipt_needs_review", 4, stored_receipt_needs_review)
+        # Legacy metadata is not proof of Stripe top-level Payment Link provenance.
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(payments)")}
+        if "verified_payment_link" not in columns:
+            connection.execute("ALTER TABLE payments ADD COLUMN verified_payment_link TEXT")
+        connection.create_function("receipt_needs_review", 5, stored_receipt_needs_review)
         connection.execute("""
             UPDATE payments SET status = 'PAID_MANUAL_REVIEW'
             WHERE status = 'PAID_PENDING_FULFILLMENT'
-              AND receipt_needs_review(metadata_json, sku, amount_minor, currency)
+              AND receipt_needs_review(metadata_json, sku, amount_minor, currency, verified_payment_link)
         """)
 
 
@@ -151,27 +171,29 @@ def explicit_sku(metadata: dict) -> str:
     return raw_sku.strip() if isinstance(raw_sku, str) else ""
 
 
-def offer_needs_review(sku: str, amount_minor: int, currency: str) -> bool:
-    # Explicit SKU metadata is not by itself an authorization to fulfill.
-    # Only known price/currency combinations can leave the manual review queue.
-    # Historical SKUs are retained for reconciliation; do not advertise them.
-    approved = {
-        "MLS-497": 49700,
-        "LB-2500": 250000,
-        "crm-safeguard-2500": 250000,
-        "contractor-audit-47": 4700,
-    }
-    return (sku not in approved or type(amount_minor) is not int
-            or amount_minor != approved[sku] or currency != "usd")
+def offer_needs_review(sku: str, amount_minor: int, currency: str,
+                       payment_link: str | None = None) -> bool:
+    """Unknown orders are retained for review, never auto-handed-off.
+
+    Link identity comes from Stripe's signed Checkout Session top-level field,
+    not from metadata that merely asserts a link or names an offer.
+    A SKU/amount allow-list without that link is not authorization to fulfill.
+    """
+    if type(amount_minor) is not int or currency != "usd":
+        return True
+    expected = VERIFIED_PAYMENT_LINK_OFFERS.get(payment_link) if isinstance(payment_link, str) else None
+    return expected is None or expected != (sku, amount_minor, currency)
 
 
-def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
+def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str,
+                                verified_payment_link: str | None = None) -> bool:
     try:
         metadata = json.loads(metadata_json)
     except (ValueError, TypeError):
         return True
     return (not isinstance(metadata, dict) or explicit_sku(metadata) != sku
-            or offer_needs_review(sku, amount_minor, currency))
+            or offer_needs_review(sku, amount_minor, currency,
+                                  verified_payment_link))
 
 
 def resolve_offer(obj: dict, amount_minor: int) -> dict:
@@ -209,13 +231,13 @@ def extract_payment(event: dict) -> dict | None:
         if str(obj.get("payment_status") or "").lower() != "paid":
             return None
         amount_minor = _safe_int(obj.get("amount_total"))
-        currency = str(obj.get("currency") or "usd").lower()
+        currency = str(obj.get("currency") or "").lower()
         customer_email = ((obj.get("customer_details") or {}).get("email") or obj.get("customer_email") or "")
         payment_intent = str(obj.get("payment_intent") or obj.get("id") or "")
         recurring = False
     else:  # invoice.paid
         amount_minor = _safe_int(obj.get("amount_paid"))
-        currency = str(obj.get("currency") or "usd").lower()
+        currency = str(obj.get("currency") or "").lower()
         customer_email = str(obj.get("customer_email") or "")
         payment_intent = str(obj.get("payment_intent") or obj.get("id") or "")
         recurring = True
@@ -223,7 +245,13 @@ def extract_payment(event: dict) -> dict | None:
         return None
     offer = resolve_offer(obj, amount_minor)
     sku = offer["sku"]
-    hold = offer_needs_review(sku, amount_minor, obj.get("currency"))
+    payment_link = obj.get("payment_link") if event_type.startswith("checkout.session") else None
+    if not isinstance(payment_link, str):
+        payment_link = None
+    hold = offer_needs_review(sku, amount_minor, currency, payment_link)
+    receipt_metadata = dict(_metadata(obj))
+    # Overwrite any user-supplied reserved metadata key with Stripe's session field.
+    receipt_metadata["_verified_payment_link"] = payment_link
     payment_reference = payment_intent or f"{event.get('id')}-{amount_minor}"
     return {
         "payment_reference": payment_reference,
@@ -239,7 +267,8 @@ def extract_payment(event: dict) -> dict | None:
         "recurring": 1 if recurring else 0,
         "status": "PAID_MANUAL_REVIEW" if hold else "PAID_PENDING_FULFILLMENT",
         "created_at": utc_now(),
-        "metadata_json": json.dumps(_metadata(obj), sort_keys=True),
+        "metadata_json": json.dumps(receipt_metadata, sort_keys=True),
+        "verified_payment_link": payment_link,
     }
 
 
@@ -255,6 +284,9 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
             (event_id, event_type, utc_now(), hashlib.sha256(payload).hexdigest()),
         )
         if cursor.rowcount == 0:
+            prior = connection.execute("SELECT payload_sha256 FROM stripe_events WHERE event_id = ?", (event_id,)).fetchone()
+            if not prior or not hmac.compare_digest(prior["payload_sha256"], hashlib.sha256(payload).hexdigest()):
+                raise ValueError("Stripe event ID conflicts with stored payload digest")
             return False, None
         if payment:
             payment_cursor = connection.execute(
@@ -262,13 +294,13 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
                 INSERT OR IGNORE INTO payments(
                     payment_reference, event_id, event_type, customer_email, amount_minor,
                     currency, offer_name, sku, fulfill_hours, session_id, recurring,
-                    status, created_at, metadata_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    status, created_at, metadata_json, verified_payment_link
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 tuple(payment[key] for key in (
                     "payment_reference", "event_id", "event_type", "customer_email", "amount_minor",
                     "currency", "offer_name", "sku", "fulfill_hours", "session_id", "recurring",
-                    "status", "created_at", "metadata_json"
+                    "status", "created_at", "metadata_json", "verified_payment_link"
                 )),
             )
             if payment_cursor.rowcount == 0:
@@ -279,6 +311,11 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
 def reserve_fulfillment_attempt(payment_reference: str) -> bool:
     """Claim one handoff attempt; crash never falsely marks it delivered."""
     with _connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM payments WHERE payment_reference = ?", (payment_reference,)).fetchone()
+        if not row or stored_receipt_needs_review(row["metadata_json"], row["sku"], row["amount_minor"], row["currency"], row["verified_payment_link"]):
+            connection.execute("UPDATE payments SET status = 'PAID_MANUAL_REVIEW' WHERE payment_reference = ? AND status = 'PAID_PENDING_FULFILLMENT'", (payment_reference,))
+            return False
         cursor = connection.execute(
             """
             UPDATE payments SET status = 'FULFILLMENT_ATTEMPTING'
@@ -354,15 +391,18 @@ def notify_fulfillment(payment: dict) -> bool:
     # Never send buyer identity, payment references or order details without
     # authenticating the downstream receiver. If credentials are missing,
     # preserve the pending row for an explicitly authorized later retry.
-    if not FULFILLMENT_WEBHOOK_TOKEN:
-        log("Fulfillment withheld: downstream bearer token not configured")
+    # enterprise/api.py requires a receiver token of at least 32 characters.
+    # Reject a misconfigured short token before reserving a fulfillment attempt:
+    # otherwise a predictable 401 from staging becomes an ambiguous outcome.
+    if len(FULFILLMENT_WEBHOOK_TOKEN) < 32:
+        log("Fulfillment withheld: downstream bearer token missing or too short")
         return False
     try:
         target = urlparse(FULFILLMENT_WEBHOOK_URL)
         if (target.scheme != "https" or not target.hostname
                 or target.username is not None or target.password is not None
                 or target.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
-                or target.fragment):
+                or target.fragment or target.query or target.port not in (None, 443)):
             log("Fulfillment target rejected: must be a nonlocal HTTPS endpoint")
             return False
     except ValueError:
