@@ -10,10 +10,22 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
+from fulfillment_transport import open_no_redirect as urlopen
 
 PORT = int(os.environ.get("PORT", "8080"))
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+METRICS_READ_TOKEN = os.environ.get("METRICS_READ_TOKEN", "")
+ALLOW_UNVERIFIED_WEBHOOKS = os.environ.get("ALLOW_UNVERIFIED_WEBHOOKS", "false").lower() == "true"
+GARCAR_ENVIRONMENT = os.environ.get("GARCAR_ENVIRONMENT", "production").strip().lower()
+SERVER_HOST = os.environ.get("HOST", "0.0.0.0").strip()
+# Unsigned events are permissible ONLY on a loopback listener in local/test.
+# A production host setting always requires Stripe signature verification.
+UNSIGNED_LOCAL_TEST = (
+    ALLOW_UNVERIFIED_WEBHOOKS
+    and GARCAR_ENVIRONMENT in {"local", "test"}
+    and SERVER_HOST == "127.0.0.1"
+)
 FULFILLMENT_WEBHOOK_URL = os.environ.get("FULFILLMENT_WEBHOOK_URL", "")
 FULFILLMENT_WEBHOOK_TOKEN = os.environ.get("FULFILLMENT_WEBHOOK_TOKEN", "")
 DATA_DIR = Path(os.environ.get("DATA_DIR", "./data"))
@@ -78,6 +90,13 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at);
             """
         )
+        # Older versions could leave an unidentified offer pending for dispatch.
+        connection.create_function("receipt_needs_review", 4, stored_receipt_needs_review)
+        connection.execute("""
+            UPDATE payments SET status = 'PAID_MANUAL_REVIEW'
+            WHERE status = 'PAID_PENDING_FULFILLMENT'
+              AND receipt_needs_review(metadata_json, sku, amount_minor, currency)
+        """)
 
 
 def verify_stripe_signature(payload: bytes, signature_header: str, secret: str, now: int | None = None) -> bool:
@@ -107,6 +126,14 @@ def verify_stripe_signature(payload: bytes, signature_header: str, secret: str, 
     return any(hmac.compare_digest(expected, candidate) for candidate in signatures)
 
 
+def metrics_authorized(authorization: str) -> bool:
+    """Compare the complete metrics bearer token without exposing its value."""
+    if (not METRICS_READ_TOKEN.isascii() or not METRICS_READ_TOKEN
+            or not authorization.isascii() or not authorization.startswith("Bearer ")):
+        return False
+    return hmac.compare_digest(authorization[7:], METRICS_READ_TOKEN)
+
+
 def _safe_int(value, default: int = 0) -> int:
     try:
         return int(value)
@@ -119,9 +146,37 @@ def _metadata(obj: dict) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def explicit_sku(metadata: dict) -> str:
+    raw_sku = metadata.get("sku") or metadata.get("offer_id")
+    return raw_sku.strip() if isinstance(raw_sku, str) else ""
+
+
+def offer_needs_review(sku: str, amount_minor: int, currency: str) -> bool:
+    # Explicit SKU metadata is not by itself an authorization to fulfill.
+    # Only known price/currency combinations can leave the manual review queue.
+    # Historical SKUs are retained for reconciliation; do not advertise them.
+    approved = {
+        "MLS-497": 49700,
+        "LB-2500": 250000,
+        "crm-safeguard-2500": 250000,
+        "contractor-audit-47": 4700,
+    }
+    return (sku not in approved or type(amount_minor) is not int
+            or amount_minor != approved[sku] or currency != "usd")
+
+
+def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
+    try:
+        metadata = json.loads(metadata_json)
+    except (ValueError, TypeError):
+        return True
+    return (not isinstance(metadata, dict) or explicit_sku(metadata) != sku
+            or offer_needs_review(sku, amount_minor, currency))
+
+
 def resolve_offer(obj: dict, amount_minor: int) -> dict:
     metadata = _metadata(obj)
-    sku = str(metadata.get("sku") or metadata.get("offer_id") or "").strip()
+    sku = explicit_sku(metadata)
     name = str(metadata.get("offer_name") or metadata.get("product_name") or "").strip()
     hours = _safe_int(metadata.get("fulfill_hours"), 0)
     if sku or name:
@@ -167,6 +222,8 @@ def extract_payment(event: dict) -> dict | None:
     if amount_minor <= 0:
         return None
     offer = resolve_offer(obj, amount_minor)
+    sku = offer["sku"]
+    hold = offer_needs_review(sku, amount_minor, obj.get("currency"))
     payment_reference = payment_intent or f"{event.get('id')}-{amount_minor}"
     return {
         "payment_reference": payment_reference,
@@ -180,7 +237,7 @@ def extract_payment(event: dict) -> dict | None:
         "fulfill_hours": offer["fulfill_hours"],
         "session_id": str(obj.get("id") or ""),
         "recurring": 1 if recurring else 0,
-        "status": "PAID_PENDING_FULFILLMENT",
+        "status": "PAID_MANUAL_REVIEW" if hold else "PAID_PENDING_FULFILLMENT",
         "created_at": utc_now(),
         "metadata_json": json.dumps(_metadata(obj), sort_keys=True),
     }
@@ -219,13 +276,12 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
     return True, payment
 
 
-def mark_fulfillment_notified(payment_reference: str) -> bool:
-    """Atomically transition a pending payment to FULFILLMENT_NOTIFIED. Returns True if claimed."""
+def reserve_fulfillment_attempt(payment_reference: str) -> bool:
+    """Claim one handoff attempt; crash never falsely marks it delivered."""
     with _connect() as connection:
         cursor = connection.execute(
             """
-            UPDATE payments
-            SET status = 'FULFILLMENT_NOTIFIED'
+            UPDATE payments SET status = 'FULFILLMENT_ATTEMPTING'
             WHERE payment_reference = ? AND status = 'PAID_PENDING_FULFILLMENT'
             """,
             (payment_reference,),
@@ -233,16 +289,88 @@ def mark_fulfillment_notified(payment_reference: str) -> bool:
         return cursor.rowcount == 1
 
 
+def finish_fulfillment_attempt(payment_reference: str, *, confirmed: bool) -> None:
+    """Unknown outcomes require reconciliation; never retry blindly."""
+    status = "FULFILLMENT_NOTIFIED" if confirmed else "FULFILLMENT_OUTCOME_UNKNOWN"
+    with _connect() as connection:
+        cursor = connection.execute(
+            """
+            UPDATE payments SET status = ?
+            WHERE payment_reference = ? AND status = 'FULFILLMENT_ATTEMPTING'
+            """,
+            (status, payment_reference),
+        )
+        if cursor.rowcount != 1:
+            raise RuntimeError("fulfillment state transition lost or already consumed")
+
+
+def fulfillment_summary() -> dict:
+    """No PII; status counts for manual reconciliation and monitoring."""
+    with _connect() as connection:
+        rows = connection.execute(
+            "SELECT status, COUNT(*) AS count FROM payments GROUP BY status"
+        ).fetchall()
+    counts = {row["status"]: row["count"] for row in rows}
+    return {
+        "paid_pending_fulfillment": counts.get("PAID_PENDING_FULFILLMENT", 0),
+        "paid_manual_review": counts.get("PAID_MANUAL_REVIEW", 0),
+        "fulfillment_attempting": counts.get("FULFILLMENT_ATTEMPTING", 0),
+        "fulfillment_outcome_unknown": counts.get("FULFILLMENT_OUTCOME_UNKNOWN", 0),
+        "fulfillment_notified": counts.get("FULFILLMENT_NOTIFIED", 0),
+        "no_customer_identifiers": True,
+        "note": "Notification does not mean service was delivered; reconcile unknown outcomes before retry.",
+    }
+
+
+def valid_fulfillment_receipt(status: int, body: bytes, reference: str) -> bool:
+    """Only a reference-bound durable intake acknowledgment counts as notified."""
+    if status not in (200, 202) or not isinstance(body, bytes) or not 0 < len(body) <= 4096:
+        return False
+    try:
+        def unique(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("duplicate receipt key")
+                obj[key] = value
+            return obj
+        receipt = json.loads(body, object_pairs_hook=unique)
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    return (isinstance(receipt, dict)
+            and receipt.get("accepted") is True
+            and receipt.get("duplicate") is (status == 200)
+            and receipt.get("payment_reference") == reference
+            and receipt.get("processing_status") == "RECEIVED_UNFULFILLED"
+            and receipt.get("revenue_verification") == "upstream_stripe_reconciliation_required")
+
+
 def notify_fulfillment(payment: dict) -> bool:
+    # An untagged or name-only payment must never trigger an external handoff.
+    if payment.get("status") != "PAID_PENDING_FULFILLMENT":
+        return False
     if not FULFILLMENT_WEBHOOK_URL:
         return False
-    if not FULFILLMENT_WEBHOOK_URL.startswith("https://"):
-        log("FULFILLMENT_WEBHOOK_URL rejected: HTTPS is required")
+    # Never send buyer identity, payment references or order details without
+    # authenticating the downstream receiver. If credentials are missing,
+    # preserve the pending row for an explicitly authorized later retry.
+    if not FULFILLMENT_WEBHOOK_TOKEN:
+        log("Fulfillment withheld: downstream bearer token not configured")
         return False
-    # Claim first so concurrent/redelivered events cannot double-notify.
-    if not mark_fulfillment_notified(payment["payment_reference"]):
-        log(f"Fulfillment already claimed or not pending: {payment['payment_reference']}")
-        return True  # Treat as success; already handled.
+    try:
+        target = urlparse(FULFILLMENT_WEBHOOK_URL)
+        if (target.scheme != "https" or not target.hostname
+                or target.username is not None or target.password is not None
+                or target.hostname.lower() in {"localhost", "127.0.0.1", "::1"}
+                or target.fragment):
+            log("Fulfillment target rejected: must be a nonlocal HTTPS endpoint")
+            return False
+    except ValueError:
+        log("Fulfillment target rejected: invalid URL")
+        return False
+    if not reserve_fulfillment_attempt(payment["payment_reference"]):
+        log("Fulfillment already attempted; requires state reconciliation before resending")
+        return False
     payload = {
         "event": "garcar.payment.received",
         "payment_reference": payment["payment_reference"],
@@ -258,30 +386,28 @@ def notify_fulfillment(payment: dict) -> bool:
     body = json.dumps(payload).encode()
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "garcar-payments/2.0",
+        "User-Agent": "garcar-payments/2.1",
         "Idempotency-Key": payment["payment_reference"],
     }
     if FULFILLMENT_WEBHOOK_TOKEN:
         headers["Authorization"] = f"Bearer {FULFILLMENT_WEBHOOK_TOKEN}"
+    confirmed = False
     try:
-        with urlopen(Request(FULFILLMENT_WEBHOOK_URL, data=body, headers=headers, method="POST"), timeout=10) as response:
-            ok = 200 <= response.status < 300
-            if not ok:
-                # Revert claim so Stripe redelivery can retry.
-                with _connect() as connection:
-                    connection.execute(
-                        "UPDATE payments SET status = 'PAID_PENDING_FULFILLMENT' WHERE payment_reference = ?",
-                        (payment["payment_reference"],),
-                    )
-            return ok
-    except Exception as exc:
-        log(f"Fulfillment notification failed: {type(exc).__name__}")
-        with _connect() as connection:
-            connection.execute(
-                "UPDATE payments SET status = 'PAID_PENDING_FULFILLMENT' WHERE payment_reference = ?",
-                (payment["payment_reference"],),
+        with urlopen(
+            Request(FULFILLMENT_WEBHOOK_URL, data=body, headers=headers, method="POST"),
+            timeout=10,
+        ) as response:
+            confirmed = valid_fulfillment_receipt(
+                response.status, response.read(4097), payment["payment_reference"]
             )
-        return False
+    except Exception as exc:
+        # Network timeout, reset, non-2xx HTTP: the remote side might still
+        # have applied the action. Failing open and auto-retrying could
+        # duplicate client fulfillment.
+        log(f"Fulfillment notification outcome unknown: {type(exc).__name__}")
+    finally:
+        finish_fulfillment_attempt(payment["payment_reference"], confirmed=confirmed)
+    return confirmed
 
 
 def aggregate_revenue() -> dict:
@@ -319,15 +445,32 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = urlparse(self.path).path
+        if path in ("/revenue", "/mrr", "/fulfillment-status"):
+            if not METRICS_READ_TOKEN:
+                self._json(503, {"error": "private metrics not configured"})
+                return
+            if not metrics_authorized(self.headers.get("Authorization", "")):
+                self._json(403, {"error": "forbidden"})
+                return
         if path == "/health":
             self._json(200, {
-                "ok": True,
-                "webhook_verification": bool(STRIPE_WEBHOOK_SECRET),
-                "fulfillment_configured": bool(FULFILLMENT_WEBHOOK_URL),
-                "database": str(DB_PATH),
+                "alive": True,
+                "webhook_signature_configured": bool(STRIPE_WEBHOOK_SECRET),
+                "unsigned_local_test_enabled": bool(UNSIGNED_LOCAL_TEST),
+                "fulfillment_configured": bool(FULFILLMENT_WEBHOOK_URL and FULFILLMENT_WEBHOOK_TOKEN),
+                "ready_for_live_webhooks": bool(STRIPE_WEBHOOK_SECRET),
+            })
+        elif path == "/ready":
+            configured = bool(STRIPE_WEBHOOK_SECRET)
+            self._json(200 if configured else 503, {
+                "ready": configured,
+                "reason": "signature_configured" if configured
+                          else "stripe_webhook_signing_secret_missing",
             })
         elif path in ("/revenue", "/mrr"):
             self._json(200, aggregate_revenue())
+        elif path == "/fulfillment-status":
+            self._json(200, fulfillment_summary())
         else:
             self._json(404, {"error": "not found"})
 
@@ -345,13 +488,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         payload = self.rfile.read(length)
         signature = self.headers.get("Stripe-Signature", "")
-        if not STRIPE_WEBHOOK_SECRET:
-            log("Webhook rejected: STRIPE_WEBHOOK_SECRET is not configured")
-            self._json(503, {"error": "webhook verification not configured"})
+        if STRIPE_WEBHOOK_SECRET:
+            if not verify_stripe_signature(payload, signature, STRIPE_WEBHOOK_SECRET):
+                self._json(400, {"error": "invalid signature"})
+                return
+        elif not UNSIGNED_LOCAL_TEST:
+            log("Webhook rejected: signature required; unsigned mode is loopback local/test only")
+            self._json(503, {"error": "webhook signature required"})
             return
-        if not verify_stripe_signature(payload, signature, STRIPE_WEBHOOK_SECRET):
-            self._json(400, {"error": "invalid signature"})
-            return
+        else:
+            log("WARNING: unsigned local-only test request accepted")
         try:
             event = json.loads(payload)
             if not isinstance(event, dict):
@@ -369,57 +515,85 @@ class Handler(BaseHTTPRequestHandler):
             self._json(500, {"error": "database unavailable"})
             return
         if not inserted:
-            # Duplicate event: still attempt fulfillment if a pending payment exists for this event
-            # (covers prior failed notification that returned 200).
-            pending = None
-            if payment is None:
-                try:
-                    event_id = str(event.get("id") or "").strip()
-                    with _connect() as connection:
-                        row = connection.execute(
-                            "SELECT * FROM payments WHERE event_id = ? AND status = ? LIMIT 1",
-                            (event_id, "PAID_PENDING_FULFILLMENT"),
-                        ).fetchone()
-                        if row:
-                            pending = dict(row)
-                except sqlite3.Error as db_exc:
-                    log(f"Database lookup failed on duplicate event: {db_exc}")
-                    self._json(500, {"error": "database unavailable", "duplicate": True})
-                    return
-            if pending and FULFILLMENT_WEBHOOK_URL:
-                notified = notify_fulfillment(pending)
-                if not notified:
-                    self._json(502, {"received": True, "duplicate": True, "fulfillment_retry_failed": True})
-                    return
-                self._json(200, {"received": True, "duplicate": True, "fulfillment_notified": True})
+            # Stripe may redeliver an event after the receiver timed out.
+            # Only never-attempted pending rows may be dispatched again.
+            prior = None
+            try:
+                event_id = str(event.get("id") or "").strip()
+                with _connect() as connection:
+                    row = connection.execute(
+                        "SELECT * FROM payments WHERE event_id = ? LIMIT 1",
+                        (event_id,),
+                    ).fetchone()
+                    if row:
+                        prior = dict(row)
+            except sqlite3.Error as exc:
+                log(f"Duplicate-event payment state lookup failed: {type(exc).__name__}")
+                self._json(500, {"error": "database unavailable", "duplicate": True})
                 return
-            self._json(200, {"received": True, "duplicate": True})
+            if prior and prior["status"] == "PAID_MANUAL_REVIEW":
+                self._json(200, {"received": True, "duplicate": True, "manual_review_required": True})
+                return
+            if prior and prior["status"] in (
+                    "FULFILLMENT_ATTEMPTING", "FULFILLMENT_OUTCOME_UNKNOWN"):
+                self._json(200, {
+                    "received": True, "duplicate": True,
+                    "manual_reconciliation_required": True,
+                    "fulfillment_status": prior["status"],
+                })
+                return
+            if prior and prior["status"] == "FULFILLMENT_NOTIFIED":
+                self._json(200, {
+                    "received": True, "duplicate": True,
+                    "fulfillment_notified": True,
+                })
+                return
+            if (prior and prior["status"] == "PAID_PENDING_FULFILLMENT"
+                    and FULFILLMENT_WEBHOOK_URL):
+                if notify_fulfillment(prior):
+                    self._json(200, {
+                        "received": True, "duplicate": True,
+                        "fulfillment_notified": True,
+                    })
+                    return
+                self._json(200, {
+                    "received": True, "duplicate": True,
+                    "manual_reconciliation_required": True,
+                    "note": "Fulfillment delivery not confirmed; inspect outcome status.",
+                })
+                return
+            self._json(200, {"received": True, "duplicate": True,
+                             "payment_pending_manual_fulfillment": bool(prior)})
             return
         notified = notify_fulfillment(payment) if payment else False
         if payment:
             log(f"PAYMENT QUEUED reference={payment['payment_reference']} sku={payment['sku']} amount_minor={payment['amount_minor']}")
-            if FULFILLMENT_WEBHOOK_URL and not notified:
+            if (FULFILLMENT_WEBHOOK_URL and payment["status"] == "PAID_PENDING_FULFILLMENT"
+                    and not notified):
                 # Return non-2xx so Stripe retries; payment row already persisted.
                 self._json(502, {
                     "received": True,
                     "payment_queued": True,
                     "fulfillment_notified": False,
-                    "error": "fulfillment notification failed — will retry on Stripe redelivery",
+                    "error": "fulfillment delivery unconfirmed — reconcile before any retry",
                 })
                 return
         self._json(200, {
             "received": True,
             "payment_queued": bool(payment),
+            "manual_review_required": bool(payment and payment["status"] == "PAID_MANUAL_REVIEW"),
             "fulfillment_notified": notified,
         })
 
 
 def main():
     init_db()
-    if not STRIPE_WEBHOOK_SECRET:
-        log("STRIPE_WEBHOOK_SECRET missing: health checks pass, but webhooks are rejected")
-    log(f"Garcar Payments v2 listening on 0.0.0.0:{PORT}; database={DB_PATH}")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    if not STRIPE_WEBHOOK_SECRET and not UNSIGNED_LOCAL_TEST:
+        log("STRIPE_WEBHOOK_SECRET missing: /ready returns 503 and webhooks are rejected")
+    if ALLOW_UNVERIFIED_WEBHOOKS and not UNSIGNED_LOCAL_TEST:
+        log("Unsigned test flag ignored outside loopback local/test environment")
+    log(f"Garcar Payments listening on {SERVER_HOST}:{PORT}")
+    ThreadingHTTPServer((SERVER_HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":
