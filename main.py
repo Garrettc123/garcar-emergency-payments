@@ -68,7 +68,8 @@ def init_db() -> None:
                 event_id TEXT PRIMARY KEY,
                 event_type TEXT NOT NULL,
                 received_at TEXT NOT NULL,
-                payload_sha256 TEXT NOT NULL
+                payload_sha256 TEXT NOT NULL,
+                matching_deliveries INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS payments (
                 payment_reference TEXT PRIMARY KEY,
@@ -90,6 +91,10 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_payments_created_at ON payments(created_at);
             """
         )
+        connection.execute("BEGIN IMMEDIATE")
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(stripe_events)")}
+        if "matching_deliveries" not in columns:
+            connection.execute("ALTER TABLE stripe_events ADD COLUMN matching_deliveries INTEGER NOT NULL DEFAULT 1")
         # Older versions could leave an unidentified offer pending for dispatch.
         connection.create_function("receipt_needs_review", 4, stored_receipt_needs_review)
         connection.execute("""
@@ -249,12 +254,17 @@ def record_event(event: dict, payload: bytes) -> tuple[bool, dict | None]:
     if not event_id or not event_type:
         raise ValueError("Stripe event must include id and type")
     payment = extract_payment(event)
+    digest = hashlib.sha256(payload).hexdigest()
     with _connect() as connection:
         cursor = connection.execute(
             "INSERT OR IGNORE INTO stripe_events(event_id, event_type, received_at, payload_sha256) VALUES (?, ?, ?, ?)",
-            (event_id, event_type, utc_now(), hashlib.sha256(payload).hexdigest()),
+            (event_id, event_type, utc_now(), digest),
         )
         if cursor.rowcount == 0:
+            connection.execute(
+                "UPDATE stripe_events SET matching_deliveries = matching_deliveries + 1 "
+                "WHERE event_id = ? AND payload_sha256 = ?", (event_id, digest),
+            )
             return False, None
         if payment:
             payment_cursor = connection.execute(
@@ -322,27 +332,53 @@ def fulfillment_summary() -> dict:
     }
 
 
+MAX_ACK_BYTES = 4096
+_RECEIPT_KEYS = {
+    "accepted",
+    "duplicate",
+    "processing_status",
+    "payment_reference",
+    "revenue_verification",
+}
+
+
+def _unique_ack_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate acknowledgment key")
+        result[key] = value
+    return result
+
+
 def valid_fulfillment_receipt(status: int, body: bytes, reference: str) -> bool:
     """Only a reference-bound durable intake acknowledgment counts as notified."""
-    if status not in (200, 202) or not isinstance(body, bytes) or not 0 < len(body) <= 4096:
+    if status not in (200, 202) or not isinstance(body, bytes) or not 0 < len(body) <= MAX_ACK_BYTES:
         return False
     try:
-        def unique(pairs):
-            obj = {}
-            for key, value in pairs:
-                if key in obj:
-                    raise ValueError("duplicate receipt key")
-                obj[key] = value
-            return obj
-        receipt = json.loads(body, object_pairs_hook=unique)
+        receipt = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_ack_pairs)
     except (ValueError, UnicodeError, RecursionError):
         return False
-    return (isinstance(receipt, dict)
-            and receipt.get("accepted") is True
-            and receipt.get("duplicate") is (status == 200)
-            and receipt.get("payment_reference") == reference
-            and receipt.get("processing_status") == "RECEIVED_UNFULFILLED"
-            and receipt.get("revenue_verification") == "upstream_stripe_reconciliation_required")
+    return (
+        isinstance(receipt, dict)
+        and set(receipt) == _RECEIPT_KEYS
+        and receipt.get("accepted") is True
+        and receipt.get("duplicate") is (status == 200)
+        and receipt.get("processing_status") == "RECEIVED_UNFULFILLED"
+        and receipt.get("payment_reference") == reference
+        and receipt.get("revenue_verification") == "upstream_stripe_reconciliation_required"
+    )
+
+
+def receipt_acknowledged(response, payment_reference) -> bool:
+    raw = response.read(MAX_ACK_BYTES + 1)
+    if not valid_fulfillment_receipt(response.status, raw, payment_reference):
+        return False
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return True
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    return content_type == "application/json"
 
 
 def notify_fulfillment(payment: dict) -> bool:
@@ -397,9 +433,7 @@ def notify_fulfillment(payment: dict) -> bool:
             Request(FULFILLMENT_WEBHOOK_URL, data=body, headers=headers, method="POST"),
             timeout=10,
         ) as response:
-            confirmed = valid_fulfillment_receipt(
-                response.status, response.read(4097), payment["payment_reference"]
-            )
+            confirmed = receipt_acknowledged(response, payment["payment_reference"])
     except Exception as exc:
         # Network timeout, reset, non-2xx HTTP: the remote side might still
         # have applied the action. Failing open and auto-retrying could
@@ -431,6 +465,8 @@ def aggregate_revenue() -> dict:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "GarcarPayments/2.0"
+    expected_livemode = True
+    wrong_mode_reason = "non_live_event"
 
     def log_message(self, format_string, *args):
         log(f"HTTP {self.address_string()} {format_string % args}")
@@ -502,9 +538,8 @@ class Handler(BaseHTTPRequestHandler):
             event = json.loads(payload)
             if not isinstance(event, dict):
                 raise ValueError("Stripe event must be an object")
-            # A production endpoint must never treat synthetic / test-mode events as revenue.
-            if event.get("livemode") is not True:
-                self._json(200, {"received": True, "ignored": True, "reason": "non_live_event"})
+            if event.get("livemode") is not self.expected_livemode:
+                self._json(200, {"received": True, "ignored": True, "reason": self.wrong_mode_reason})
                 return
             inserted, payment = record_event(event, payload)
         except (json.JSONDecodeError, ValueError) as exc:

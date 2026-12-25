@@ -83,6 +83,17 @@ class PaymentReceiverTests(unittest.TestCase):
         event["data"]["object"]["payment_status"] = "unpaid"
         self.assertIsNone(main.extract_payment(event))
 
+    def test_pre_upgrade_event_starts_at_one_known_delivery(self):
+        with main._connect() as db:
+            db.execute("ALTER TABLE stripe_events DROP COLUMN matching_deliveries")
+            stored = ("fixture-existing-event", "checkout.session.completed", main.utc_now(), "existing-digest")
+            db.execute("INSERT INTO stripe_events VALUES (?, ?, ?, ?)", stored)
+        main.init_db()
+        main.init_db()
+        with main._connect() as db:
+            row = db.execute("SELECT event_id, payload_sha256, matching_deliveries FROM stripe_events").fetchone()
+        self.assertEqual(tuple(row), (stored[0], stored[3], 1))
+
     def test_unattributed_payment_is_held_without_handoff(self):
         event = self.checkout_event("evt_held_497")
         event["data"]["object"]["amount_total"] = 49700
@@ -202,6 +213,8 @@ class PaymentReceiverTests(unittest.TestCase):
 
         class Capture:
             path = "/stripe-webhook"
+            expected_livemode = True
+            wrong_mode_reason = "non_live_event"
             headers = {
                 "Content-Length": str(len(payload)),
                 "Stripe-Signature": f"t={timestamp},v1={signature}",
