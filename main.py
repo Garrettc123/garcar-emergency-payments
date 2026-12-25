@@ -198,6 +198,12 @@ def resolve_offer(obj: dict, amount_minor: int) -> dict:
     }
 
 
+def requires_manual_review(payment: dict) -> bool:
+    """Hold unattributed or name-only payments for explicit offer attribution."""
+    sku = str(payment.get("sku") or "").strip()
+    return not sku or sku == "metadata-offer" or sku.startswith("manual-review-")
+
+
 def extract_payment(event: dict) -> dict | None:
     event_type = str(event.get("type") or "")
     if event_type not in FULFILLABLE_EVENTS:
@@ -565,8 +571,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"received": True, "duplicate": True,
                              "payment_pending_manual_fulfillment": bool(prior)})
             return
-        notified = notify_fulfillment(payment) if payment else False
+        notified = notify_fulfillment(payment) if payment and not requires_manual_review(payment) else False
         if payment:
+            if requires_manual_review(payment):
+                log(f"PAYMENT HELD for offer attribution reference={payment['payment_reference']}")
+                self._json(200, {
+                    "received": True,
+                    "payment_queued": True,
+                    "fulfillment_notified": False,
+                    "fulfillment_held": True,
+                    "reason": "manual_offer_attribution",
+                })
+                return
             log(f"PAYMENT QUEUED reference={payment['payment_reference']} sku={payment['sku']} amount_minor={payment['amount_minor']}")
             if (FULFILLMENT_WEBHOOK_URL and payment["status"] == "PAID_PENDING_FULFILLMENT"
                     and not notified):
