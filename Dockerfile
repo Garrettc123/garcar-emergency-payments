@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
-COPY main.py .
+COPY main.py fulfillment_transport.py ./
 # Railway mounts volumes after image build; permissions must be fixed at runtime.
 # gosu drops privileges before the webhook server starts.
 RUN apt-get update \

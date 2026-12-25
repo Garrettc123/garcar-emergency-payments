@@ -29,7 +29,15 @@ def checkout():
 
 
 class Response:
-    status = 204
+    status = 202
+
+    def read(self, size):
+        return json.dumps({
+            "accepted": True, "duplicate": False,
+            "payment_reference": "pi_synthetic_001",
+            "processing_status": "RECEIVED_UNFULFILLED",
+            "revenue_verification": "upstream_stripe_reconciliation_required",
+        }).encode()[:size]
 
     def __enter__(self):
         return self
@@ -107,7 +115,7 @@ class ReceiverSafetyTests(unittest.TestCase):
             with urlopen(root + "/ready", timeout=4) as response:
                 self.assertEqual(response.status, 200)
 
-    def test_successful_notification_is_marked_only_after_2xx(self):
+    def test_successful_notification_requires_bound_receipt(self):
         payment = self._payment()
         with patch.object(main, "urlopen", return_value=Response()) as send:
             self.assertTrue(main.notify_fulfillment(payment))

@@ -10,7 +10,8 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
-from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.request import Request
+from fulfillment_transport import open_no_redirect as urlopen
 
 PORT = int(os.environ.get("PORT", "8080"))
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
@@ -156,8 +157,17 @@ def explicit_sku(metadata: dict) -> str:
 
 
 def offer_needs_review(sku: str, amount_minor: int, currency: str) -> bool:
-    return (not sku or sku.startswith("manual-review-") or sku == "metadata-offer"
-            or (sku == "MLS-497" and (amount_minor != 49700 or currency != "usd")))
+    # Explicit SKU metadata is not by itself an authorization to fulfill.
+    # Only known price/currency combinations can leave the manual review queue.
+    # Historical SKUs are retained for reconciliation; do not advertise them.
+    approved = {
+        "MLS-497": 49700,
+        "LB-2500": 250000,
+        "crm-safeguard-2500": 250000,
+        "contractor-audit-47": 4700,
+    }
+    return (sku not in approved or type(amount_minor) is not int
+            or amount_minor != approved[sku] or currency != "usd")
 
 
 def stored_receipt_needs_review(metadata_json: str, sku: str, amount_minor: int, currency: str) -> bool:
@@ -322,17 +332,14 @@ def fulfillment_summary() -> dict:
     }
 
 
-MAX_ACK_BYTES = 8192
-
-
-class _NoFulfillmentRedirect(HTTPRedirectHandler):
-    """Do not forward the bearer credential or order data to a redirect target."""
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
-
-
-def urlopen(request, timeout):
-    return build_opener(_NoFulfillmentRedirect()).open(request, timeout=timeout)
+MAX_ACK_BYTES = 4096
+_RECEIPT_KEYS = {
+    "accepted",
+    "duplicate",
+    "processing_status",
+    "payment_reference",
+    "revenue_verification",
+}
 
 
 def _unique_ack_pairs(pairs):
@@ -344,28 +351,34 @@ def _unique_ack_pairs(pairs):
     return result
 
 
-def receipt_acknowledged(response, payment_reference):
-    """Acknowledge only the fulfillment API's receipt-only contract."""
-    if response.status not in (200, 202):
-        return False
-    if response.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+def valid_fulfillment_receipt(status: int, body: bytes, reference: str) -> bool:
+    """Only a reference-bound durable intake acknowledgment counts as notified."""
+    if status not in (200, 202) or not isinstance(body, bytes) or not 0 < len(body) <= MAX_ACK_BYTES:
         return False
     try:
-        raw = response.read(MAX_ACK_BYTES + 1)
-        if not raw or len(raw) > MAX_ACK_BYTES:
-            return False
-        ack = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_ack_pairs)
-    except (ValueError, UnicodeError):
+        receipt = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_ack_pairs)
+    except (ValueError, UnicodeError, RecursionError):
         return False
     return (
-        isinstance(ack, dict)
-        and set(ack) == {"accepted", "duplicate", "processing_status", "payment_reference", "revenue_verification"}
-        and ack.get("accepted") is True
-        and ack.get("duplicate") is (response.status == 200)
-        and ack.get("processing_status") == "RECEIVED_UNFULFILLED"
-        and ack.get("payment_reference") == payment_reference
-        and ack.get("revenue_verification") == "upstream_stripe_reconciliation_required"
+        isinstance(receipt, dict)
+        and set(receipt) == _RECEIPT_KEYS
+        and receipt.get("accepted") is True
+        and receipt.get("duplicate") is (status == 200)
+        and receipt.get("processing_status") == "RECEIVED_UNFULFILLED"
+        and receipt.get("payment_reference") == reference
+        and receipt.get("revenue_verification") == "upstream_stripe_reconciliation_required"
     )
+
+
+def receipt_acknowledged(response, payment_reference) -> bool:
+    raw = response.read(MAX_ACK_BYTES + 1)
+    if not valid_fulfillment_receipt(response.status, raw, payment_reference):
+        return False
+    headers = getattr(response, "headers", None)
+    if headers is None:
+        return True
+    content_type = headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+    return content_type == "application/json"
 
 
 def notify_fulfillment(payment: dict) -> bool:
